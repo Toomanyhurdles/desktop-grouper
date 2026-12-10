@@ -23,7 +23,7 @@ from gi.repository import Gtk, Gdk, Gio, GLib, GdkPixbuf, Pango  # noqa: E402
 import cairo  # noqa: E402
 
 APP_ID = 'io.github.toomanyhurdles.DesktopGrouper'
-VERSION = '1.1.0'
+VERSION = '1.1.1'
 GITHUB_REPO = 'Toomanyhurdles/desktop-grouper'
 GITHUB_URL = 'https://github.com/' + GITHUB_REPO
 LATEST_RELEASE_API = 'https://api.github.com/repos/%s/releases/latest' % GITHUB_REPO
@@ -489,6 +489,7 @@ class GroupWindow(Gtk.Window):
         self.g = group
         self.expanded = False
         self.offset = (0, 0)          # anchor minus window position while open
+        self.collapsed_size = (108, 80)
         self.expand_id = 0
         self.collapse_id = 0
         self.move_id = 0
@@ -609,6 +610,7 @@ class GroupWindow(Gtk.Window):
         self.connect('leave-notify-event', self.on_leave)
         self.connect('button-press-event', self.on_button_press)
         self.connect('configure-event', self.on_configure)
+        self.connect('size-allocate', self.on_size_allocate)
 
         self.update_header()
         self.watch_folder()
@@ -783,16 +785,27 @@ class GroupWindow(Gtk.Window):
         self.place_expanded()
         self.queue_draw()
 
+    def on_size_allocate(self, _w, alloc):
+        if not self.expanded:
+            self.collapsed_size = (alloc.width, alloc.height)
+
     def place_expanded(self):
+        """Position the open window. On the right half of a screen it opens
+        to the left; near the bottom it opens upwards if there's no room."""
         _min, nat = self.get_preferred_size()
         w, h = nat.width, nat.height
+        cw, ch = self.collapsed_size
         ax, ay = self.g['x'], self.g['y']
-        wa = workarea_at(ax, ay)
-        x, y = ax, ay
-        if x + w > wa.x + wa.width:
-            x = max(wa.x, wa.x + wa.width - w)
+        wa = workarea_at(ax + cw // 2, ay + ch // 2)
+        if ax + cw / 2 > wa.x + wa.width / 2:
+            x = ax + cw - w                 # right edges line up
+        else:
+            x = ax                          # left edges line up
+        y = ay
         if y + h > wa.y + wa.height:
-            y = max(wa.y, wa.y + wa.height - h)
+            y = ay + ch - h                 # bottom edges line up
+        x = min(max(x, wa.x), wa.x + wa.width - w)
+        y = min(max(y, wa.y), wa.y + wa.height - h)
         self.offset = (ax - x, ay - y)
         self.move(x, y)
         self.resize(w, h)
@@ -846,7 +859,7 @@ class GroupWindow(Gtk.Window):
         self.user_moving = False
         wx, wy = self.get_position()
         ax, ay = wx + self.offset[0], wy + self.offset[1]
-        ax, ay = self.app.snap(ax, ay)
+        ax, ay = self.app.clamp(*self.app.snap(ax, ay), *self.collapsed_size)
         if (ax, ay) != (self.g['x'], self.g['y']):
             self.g['x'], self.g['y'] = ax, ay
             self.app.save()
@@ -1419,7 +1432,7 @@ class App(Gtk.Application):
             return
         folder = unique_path(GROUPS_ROOT, safe_name(name))
         os.makedirs(folder, exist_ok=True)
-        gx, gy = self.snap(*self.clamp(x - 52, y - 30))
+        gx, gy = self.clamp(*self.snap(x - 52, y - 30))
         g = {'id': uuid.uuid4().hex, 'name': name, 'folder': folder,
              'icon': DEFAULT_ICON, 'color': list(DEFAULT_COLOR),
              'locked': False, 'x': gx, 'y': gy}
@@ -1433,11 +1446,12 @@ class App(Gtk.Application):
         self.save()
         win.destroy()
 
-    def clamp(self, x, y):
-        wa = workarea_at(x, y)
-        x = min(max(x, wa.x), wa.x + wa.width - 110)
-        y = min(max(y, wa.y), wa.y + wa.height - 110)
-        return x, y
+    def clamp(self, x, y, w=108, h=80):
+        """Keep a closed group (size w x h) fully on the screen it's on."""
+        wa = workarea_at(x + w // 2, y + h // 2)
+        x = min(max(x, wa.x), wa.x + wa.width - w)
+        y = min(max(y, wa.y), wa.y + wa.height - h)
+        return int(x), int(y)
 
     def snap(self, x, y):
         if not self.settings.get('snap'):
@@ -1452,7 +1466,7 @@ class App(Gtk.Application):
         self.settings['snap'] = on
         if on:
             for w in self.windows.values():
-                w.g['x'], w.g['y'] = self.snap(w.g['x'], w.g['y'])
+                w.g['x'], w.g['y'] = self.clamp(*self.snap(w.g['x'], w.g['y']), *w.collapsed_size)
                 if w.expanded:
                     w.place_expanded()
                 else:
