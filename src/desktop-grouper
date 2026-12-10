@@ -24,7 +24,7 @@ from gi.repository import Gtk, Gdk, Gio, GLib, GdkPixbuf, Pango  # noqa: E402
 import cairo  # noqa: E402
 
 APP_ID = 'io.github.toomanyhurdles.DesktopGrouper'
-VERSION = '1.1.5'
+VERSION = '1.1.6'
 GITHUB_REPO = 'Toomanyhurdles/desktop-grouper'
 GITHUB_URL = 'https://github.com/' + GITHUB_REPO
 LATEST_RELEASE_API = 'https://api.github.com/repos/%s/releases/latest' % GITHUB_REPO
@@ -623,6 +623,7 @@ class GroupWindow(Gtk.Window):
         self.menu_open = False
         self.monitor = None
         self.menu = None
+        self.retired = False
 
         self.set_title('Desktop Grouper')
         self.set_wmclass('desktop-grouper', 'Desktop-grouper')
@@ -1053,10 +1054,61 @@ class GroupWindow(Gtk.Window):
             GLib.source_remove(self.collapse_id)
             self.collapse_id = 0
         if not self.expanded and not self.dragging_out:
-            self.expand()
+            self.swap_for_drag()
         return True
 
+    def swap_for_drag(self):
+        """Open for an icon being dragged in, using a brand-new window.
+
+        The program the icon is dragged from remembers the size and place of
+        every window as it was when the drag began, so a window that simply
+        grows during the drag can't be dropped on outside its old, small
+        outline. A new window that appears during the drag is noticed, so
+        the open panel is a fresh window and the closed one is retired."""
+        new = GroupWindow(self.app, self.g)
+        new.collapsed_size = self.collapsed_size
+        self.app.windows[self.g['id']] = new
+        new.expand()
+        new.show()
+        self.cancel_timers()
+        for attr in ('verify_id', 'reveal_id', 'refresh_id', 'move_id'):
+            if getattr(self, attr):
+                GLib.source_remove(getattr(self, attr))
+                setattr(self, attr, 0)
+        if self.monitor is not None:
+            self.monitor.cancel()
+            self.monitor = None
+        self.hide()
+        GLib.timeout_add(150, self._nudge_pointer)
+        # If the pointer stays still, the program the icon comes from keeps
+        # aiming at this retired window, so it stays around until the drag
+        # has moved on or ended.
+        self.retired = True
+        GLib.timeout_add_seconds(60, self._retire_now)
+
+    @staticmethod
+    def _nudge_pointer():
+        """Move the pointer by one pixel so the program the icon comes from
+        looks again at what is under it and finds the new window."""
+        try:
+            display = Gdk.Display.get_default()
+            pointer = display.get_default_seat().get_pointer()
+            screen, x, y = pointer.get_position()
+            pointer.warp(screen, x + 1, y)
+        except Exception as exc:
+            log('pointer nudge failed: %s' % exc)
+        return False
+
+    def _retire_now(self):
+        if self.retired:
+            self.retired = False
+            self.destroy()
+        return False
+
     def on_drag_leave(self, _w, _ctx, _time):
+        if self.retired:
+            GLib.idle_add(self._retire_now)
+            return
         self.schedule_collapse()
 
     def on_drag_drop(self, _w, ctx, _x, _y, time):
@@ -1072,6 +1124,8 @@ class GroupWindow(Gtk.Window):
         # Never ask the source program to delete anything: we already moved
         # what needed moving ourselves.
         Gtk.drag_finish(ctx, added > 0, False, time)
+        if self.retired:
+            GLib.timeout_add(500, self._retire_now)
 
     def take_uris(self, uris):
         desk = desktop_dir()
