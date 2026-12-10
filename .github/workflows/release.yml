@@ -1,0 +1,39 @@
+# When a version tag such as v1.2.0 is pushed, build the .deb and publish
+# a GitHub release with it attached. The in-app updater looks for these.
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check the tag matches the version in the program
+        run: |
+          V=$(sed -n "s/^VERSION = '\(.*\)'/\1/p" src/desktop-grouper)
+          if [ "v$V" != "$GITHUB_REF_NAME" ]; then
+            echo "Tag $GITHUB_REF_NAME does not match VERSION $V in src/desktop-grouper"
+            exit 1
+          fi
+
+      - name: Check the program has no syntax errors
+        run: python3 -m py_compile src/desktop-grouper
+
+      - name: Build the .deb
+        run: ./build-deb.sh
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          NOTES=release-notes/$GITHUB_REF_NAME.md
+          [ -f "$NOTES" ] || echo "Desktop Grouper ${GITHUB_REF_NAME#v}" > "$NOTES"
+          gh release create "$GITHUB_REF_NAME" desktop-grouper_*_all.deb \
+            --title "Desktop Grouper ${GITHUB_REF_NAME#v}" --notes-file "$NOTES"
