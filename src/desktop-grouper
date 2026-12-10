@@ -1,0 +1,1487 @@
+#!/usr/bin/python3
+# Desktop Grouper - group desktop icons into small windows that open on hover.
+# Copyright (c) 2026 Toomanyhurdles. MIT License.
+
+import hashlib
+import importlib
+import json
+import math
+import re
+import os
+import shutil
+import sys
+import threading
+import urllib.request
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+
+import gi
+gi.require_version('Gtk', '3.0')
+gi.require_version('Gdk', '3.0')
+gi.require_version('Pango', '1.0')
+from gi.repository import Gtk, Gdk, Gio, GLib, GdkPixbuf, Pango  # noqa: E402
+import cairo  # noqa: E402
+
+APP_ID = 'io.github.toomanyhurdles.DesktopGrouper'
+VERSION = '1.1.0'
+GITHUB_REPO = 'Toomanyhurdles/desktop-grouper'
+GITHUB_URL = 'https://github.com/' + GITHUB_REPO
+LATEST_RELEASE_API = 'https://api.github.com/repos/%s/releases/latest' % GITHUB_REPO
+UPDATE_CHECK_HOURS = 12
+
+CONFIG_DIR = os.path.join(GLib.get_user_config_dir(), 'desktop-grouper')
+CONFIG_FILE = os.path.join(CONFIG_DIR, 'groups.json')
+GROUPS_ROOT = os.path.join(GLib.get_home_dir(), 'Desktop Groups')
+
+ICON_SIZE = 48           # icons inside an open group
+GROUP_ICON_SIZE = 48     # the closed group's own icon
+ITEM_WIDTH = 76
+MAX_COLUMNS = 5
+MAX_VISIBLE_HEIGHT = 420
+EXPAND_DELAY_MS = 150
+COLLAPSE_DELAY_MS = 500
+DEFAULT_COLOR = [0.12, 0.13, 0.16, 0.80]
+DEFAULT_ICON = 'folder'
+
+URI_TARGETS = [Gtk.TargetEntry.new('text/uri-list', 0, 0)]
+
+PICKER_ICONS = [
+    'folder', 'folder-documents', 'folder-pictures', 'folder-music',
+    'folder-videos', 'folder-download', 'user-home', 'user-bookmarks',
+    'applications-internet', 'applications-graphics', 'applications-multimedia',
+    'applications-office', 'applications-games', 'applications-development',
+    'applications-system', 'applications-utilities', 'applications-science',
+    'applications-accessories', 'preferences-system', 'utilities-terminal',
+    'camera-photo', 'image-x-generic', 'audio-x-generic', 'video-x-generic',
+    'x-office-document', 'x-office-spreadsheet', 'x-office-presentation',
+    'text-x-generic', 'internet-web-browser', 'mail-message-new',
+    'emblem-favorite', 'starred', 'emblem-important', 'network-workgroup',
+    'drive-harddisk', 'computer',
+]
+
+CSS = b"""
+.dg-label {
+    color: #ffffff;
+    text-shadow: 1px 1px 2px rgba(0,0,0,0.95), 0 0 3px rgba(0,0,0,0.7);
+}
+.dg-title {
+    color: #ffffff;
+    font-weight: bold;
+    text-shadow: 1px 1px 2px rgba(0,0,0,0.9);
+}
+.dg-hint {
+    color: rgba(255,255,255,0.7);
+    font-style: italic;
+}
+.dg-view, .dg-view.view, iconview.dg-view {
+    background-color: transparent;
+    color: #ffffff;
+}
+.dg-view:selected, iconview.dg-view:selected, .dg-view.view:selected {
+    background-color: rgba(255,255,255,0.22);
+    color: #ffffff;
+    border-radius: 6px;
+}
+.dg-scroller, .dg-scroller viewport, .dg-scroller > * {
+    background-color: transparent;
+    border: none;
+}
+"""
+
+
+# ---------------------------------------------------------------- helpers
+
+def desktop_dir():
+    d = GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_DESKTOP)
+    return os.path.abspath(d or os.path.join(GLib.get_home_dir(), 'Desktop'))
+
+
+def safe_name(name):
+    name = (name or '').strip().replace('/', '-')
+    if name in ('', '.', '..'):
+        name = 'Group'
+    return name
+
+
+def unique_path(directory, name):
+    """A path in directory for name that doesn't exist yet: 'a (2).txt' etc."""
+    candidate = os.path.join(directory, name)
+    if not os.path.lexists(candidate):
+        return candidate
+    base, ext = os.path.splitext(name)
+    if base == '' or os.path.isdir(candidate):
+        base, ext = name, ''
+    n = 2
+    while True:
+        candidate = os.path.join(directory, '%s (%d)%s' % (base, n, ext))
+        if not os.path.lexists(candidate):
+            return candidate
+        n += 1
+
+
+def parent_dir(path):
+    return os.path.dirname(os.path.abspath(path.rstrip('/')))
+
+
+def pointer_position():
+    seat = Gdk.Display.get_default().get_default_seat()
+    _screen, x, y = seat.get_pointer().get_position()
+    return x, y
+
+
+def workarea_at(x, y):
+    display = Gdk.Display.get_default()
+    monitor = display.get_monitor_at_point(int(x), int(y))
+    return monitor.get_workarea()
+
+
+def pixbuf_for_gicon(gicon, size):
+    theme = Gtk.IconTheme.get_default()
+    if gicon is not None:
+        try:
+            info = theme.lookup_by_gicon(gicon, size, Gtk.IconLookupFlags.FORCE_SIZE)
+            if info is not None:
+                return info.load_icon()
+        except GLib.Error:
+            pass
+    for fallback in ('text-x-generic', 'image-missing'):
+        try:
+            return theme.load_icon(fallback, size, Gtk.IconLookupFlags.FORCE_SIZE)
+        except GLib.Error:
+            continue
+    return None
+
+
+def pixbuf_for_group_icon(icon, size):
+    """icon is either a theme icon name or a path to an image file."""
+    if icon and os.path.isabs(icon) and os.path.exists(icon):
+        try:
+            return GdkPixbuf.Pixbuf.new_from_file_at_scale(icon, size, size, True)
+        except GLib.Error:
+            pass
+    theme = Gtk.IconTheme.get_default()
+    for name in (icon, DEFAULT_ICON, 'folder'):
+        if name and theme.has_icon(name):
+            try:
+                return theme.load_icon(name, size, Gtk.IconLookupFlags.FORCE_SIZE)
+            except GLib.Error:
+                continue
+    return pixbuf_for_gicon(None, size)
+
+
+# ---------------------------------------------------------------- thumbnails
+#
+# Photos and videos get preview icons. These come from Mint's shared
+# thumbnail system (the same one the Files app uses), so anything Files can
+# preview - including RAW files if a RAW thumbnailer is installed - works here.
+# Thumbnails are made in the background so groups open instantly.
+
+THUMB_FACTORY = None
+for _ns in ('CinnamonDesktop', 'GnomeDesktop'):
+    try:
+        gi.require_version(_ns, '3.0')
+        _mod = importlib.import_module('gi.repository.' + _ns)
+        THUMB_FACTORY = _mod.DesktopThumbnailFactory.new(_mod.DesktopThumbnailSize.NORMAL)
+        break
+    except (ValueError, ImportError, AttributeError, TypeError):
+        continue
+
+# One background worker: jobs run one after another, never at the same time.
+THUMB_POOL = ThreadPoolExecutor(max_workers=1)
+THUMB_CACHE = {}          # (real path, mtime) -> pixbuf, or None = "no preview possible"
+THUMB_PENDING = {}        # (real path, mtime) -> Future, so each file gets only one job
+LOG_FILE = os.path.join(GLib.get_user_cache_dir(), 'desktop-grouper', 'log.txt')
+
+
+def log(msg):
+    try:
+        os.makedirs(os.path.dirname(LOG_FILE), exist_ok=True)
+        if os.path.exists(LOG_FILE) and os.path.getsize(LOG_FILE) > 200000:
+            os.replace(LOG_FILE, LOG_FILE + '.old')
+        with open(LOG_FILE, 'a', encoding='utf-8') as f:
+            f.write('%s  %s\n' % (GLib.DateTime.new_now_local().format('%F %T'), msg))
+    except OSError:
+        pass
+
+
+def _pixbuf_mime_types():
+    types = set()
+    for fmt in GdkPixbuf.Pixbuf.get_formats():
+        types.update(fmt.get_mime_types())
+    return types
+
+
+PIXBUF_MIMES = _pixbuf_mime_types()
+
+
+def scale_to_icon(pb):
+    w, h = pb.get_width(), pb.get_height()
+    if w <= 0 or h <= 0:
+        return None
+    s = ICON_SIZE / max(w, h)
+    if s >= 1:
+        return pb
+    return pb.scale_simple(max(1, round(w * s)), max(1, round(h * s)),
+                           GdkPixbuf.InterpType.BILINEAR)
+
+
+def _read_picture(real):
+    pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(real, ICON_SIZE * 2, ICON_SIZE * 2, True)
+    return pb.apply_embedded_orientation() or pb
+
+
+def make_thumbnail(real, mime, mtime):
+    """Runs in the background worker. Returns (pixbuf or None, definitive)."""
+    uri = Gio.File.new_for_path(real).get_uri()
+    errors = []
+
+    # 1. Ordinary pictures: read the file directly. Fast and dependable.
+    if mime in PIXBUF_MIMES:
+        try:
+            return scale_to_icon(_read_picture(real)), True
+        except GLib.Error as e:
+            errors.append('reading picture: %s' % e.message)
+
+    # 2. Anything else (RAW, video, PDF...): Mint's shared thumbnail system.
+    if THUMB_FACTORY is not None:
+        try:
+            existing = THUMB_FACTORY.lookup(uri, mtime)
+            if existing:
+                return scale_to_icon(GdkPixbuf.Pixbuf.new_from_file(existing)), True
+            if not THUMB_FACTORY.can_thumbnail(uri, mime, mtime):
+                return None, True          # nothing on this computer can preview it
+            pb = THUMB_FACTORY.generate_thumbnail(uri, mime)
+            if pb is not None:
+                try:
+                    THUMB_FACTORY.save_thumbnail(pb, uri, mtime)
+                except (GLib.Error, TypeError) as e:
+                    errors.append('saving thumbnail: %s' % e)
+                return scale_to_icon(pb), True
+            errors.append('thumbnailer gave no picture')
+        except (GLib.Error, TypeError) as e:
+            errors.append('thumbnailer: %s' % (getattr(e, 'message', None) or e))
+    elif mime not in PIXBUF_MIMES:
+        return None, True
+
+    log('No preview for %s (%s): %s' % (real, mime, '; '.join(errors)))
+    return None, False                     # failed this time; may try again later
+
+
+def request_thumbnail(real, mime, mtime, on_done):
+    """Ask for a preview. on_done(pixbuf) is called in the main thread."""
+    key = (real, mtime)
+    if key in THUMB_CACHE:
+        if THUMB_CACHE[key] is not None:
+            on_done(THUMB_CACHE[key])
+        return
+    fut = THUMB_PENDING.get(key)
+    if fut is None:
+        def job():
+            try:
+                return make_thumbnail(real, mime, mtime)
+            except Exception as e:   # never let one bad file stop the worker
+                log('Preview error for %s: %r' % (real, e))
+                return None, False
+        fut = THUMB_POOL.submit(job)
+        THUMB_PENDING[key] = fut
+
+        def finished(f):
+            def in_main():
+                THUMB_PENDING.pop(key, None)
+                pb, definitive = f.result()
+                if pb is not None or definitive:
+                    THUMB_CACHE[key] = pb
+                return False
+            GLib.idle_add(in_main, priority=GLib.PRIORITY_HIGH_IDLE)
+        fut.add_done_callback(finished)
+
+    def deliver(f):
+        def in_main():
+            pb, _definitive = f.result()
+            if pb is not None:
+                on_done(pb)
+            return False
+        GLib.idle_add(in_main)
+    fut.add_done_callback(deliver)
+
+
+def item_details(path):
+    """Return (pixbuf, display name, thumbnail job or None) for a file in a group.
+
+    The job is (real path, mime type, mtime) for files that might have a
+    picture preview; it is processed in the background."""
+    name = os.path.basename(path)
+    job = None
+    gicon = None
+    is_launcher = path.endswith('.desktop')
+    if is_launcher:
+        try:
+            app = Gio.DesktopAppInfo.new_from_filename(path)
+        except (TypeError, GLib.Error):
+            app = None
+        if app is not None:
+            name = app.get_display_name() or app.get_name() or name
+            gicon = app.get_icon()
+    f = Gio.File.new_for_path(path)
+    try:
+        info = f.query_info('standard::icon,standard::display-name,standard::type,'
+                            'standard::content-type,time::modified',
+                            Gio.FileQueryInfoFlags.NONE, None)
+        if not is_launcher or gicon is None:
+            name = info.get_display_name() or name
+        if gicon is None:
+            gicon = info.get_icon()
+        mime = Gio.content_type_get_mime_type(info.get_content_type() or '') or ''
+        if (not is_launcher and info.get_file_type() == Gio.FileType.REGULAR and mime):
+            mtime = info.get_attribute_uint64('time::modified')
+            job = (os.path.realpath(path), mime, mtime)
+            cached = THUMB_CACHE.get((job[0], mtime), False)
+            if cached is not False:
+                job = None
+                if cached is not None:
+                    return cached, name, None
+    except GLib.Error:
+        # e.g. a shortcut whose original has been deleted
+        gicon = Gio.ThemedIcon.new('emblem-unreadable')
+    return pixbuf_for_gicon(gicon, ICON_SIZE), name, job
+
+
+def open_path(path):
+    ctx = Gdk.Display.get_default().get_app_launch_context()
+    if path.endswith('.desktop'):
+        try:
+            app = Gio.DesktopAppInfo.new_from_filename(path)
+        except (TypeError, GLib.Error):
+            app = None
+        if app is not None:
+            app.launch([], ctx)
+            return
+    Gio.AppInfo.launch_default_for_uri(Gio.File.new_for_path(path).get_uri(), ctx)
+
+
+def show_error(text, secondary=None):
+    dlg = Gtk.MessageDialog(message_type=Gtk.MessageType.ERROR,
+                            buttons=Gtk.ButtonsType.OK, text=text)
+    if secondary:
+        dlg.format_secondary_text(secondary)
+    dlg.set_keep_above(True)
+    dlg.set_position(Gtk.WindowPosition.MOUSE)
+    dlg.run()
+    dlg.destroy()
+
+
+# ---------------------------------------------------------------- dialogs
+
+def ask_text(title, prompt, default=''):
+    dlg = Gtk.Dialog(title=title)
+    dlg.add_buttons('_Cancel', Gtk.ResponseType.CANCEL, '_OK', Gtk.ResponseType.OK)
+    dlg.set_default_response(Gtk.ResponseType.OK)
+    dlg.set_keep_above(True)
+    dlg.set_position(Gtk.WindowPosition.MOUSE)
+    box = dlg.get_content_area()
+    box.set_spacing(8)
+    box.set_border_width(12)
+    box.add(Gtk.Label(label=prompt, xalign=0))
+    entry = Gtk.Entry(text=default, activates_default=True, width_chars=28)
+    box.add(entry)
+    dlg.show_all()
+    entry.grab_focus()
+    resp = dlg.run()
+    text = entry.get_text().strip()
+    dlg.destroy()
+    if resp != Gtk.ResponseType.OK or not text:
+        return None
+    return text
+
+
+def ask_icon(current):
+    dlg = Gtk.Dialog(title='Choose Group Icon')
+    dlg.add_buttons('_Cancel', Gtk.ResponseType.CANCEL)
+    dlg.set_keep_above(True)
+    dlg.set_position(Gtk.WindowPosition.MOUSE)
+    result = {'icon': None}
+
+    box = dlg.get_content_area()
+    box.set_spacing(8)
+    box.set_border_width(12)
+    flow = Gtk.FlowBox(max_children_per_line=6, min_children_per_line=6,
+                       selection_mode=Gtk.SelectionMode.NONE,
+                       homogeneous=True, row_spacing=4, column_spacing=4)
+    theme = Gtk.IconTheme.get_default()
+
+    def pick(_btn, value):
+        result['icon'] = value
+        dlg.response(Gtk.ResponseType.OK)
+
+    for name in PICKER_ICONS:
+        if not theme.has_icon(name):
+            continue
+        btn = Gtk.Button()
+        btn.set_relief(Gtk.ReliefStyle.NONE)
+        btn.set_tooltip_text(name)
+        img = Gtk.Image.new_from_pixbuf(pixbuf_for_group_icon(name, 40))
+        btn.add(img)
+        btn.connect('clicked', pick, name)
+        flow.add(btn)
+    box.add(flow)
+
+    def choose_file(_btn):
+        fc = Gtk.FileChooserDialog(title='Choose an Image', action=Gtk.FileChooserAction.OPEN)
+        fc.add_buttons('_Cancel', Gtk.ResponseType.CANCEL, '_Open', Gtk.ResponseType.OK)
+        fc.set_keep_above(True)
+        flt = Gtk.FileFilter()
+        flt.set_name('Images')
+        flt.add_pixbuf_formats()
+        fc.add_filter(flt)
+        if fc.run() == Gtk.ResponseType.OK:
+            result['icon'] = fc.get_filename()
+            fc.destroy()
+            dlg.response(Gtk.ResponseType.OK)
+        else:
+            fc.destroy()
+
+    file_btn = Gtk.Button(label='Use an Image File…')
+    file_btn.connect('clicked', choose_file)
+    box.add(file_btn)
+
+    dlg.show_all()
+    resp = dlg.run()
+    dlg.destroy()
+    if resp == Gtk.ResponseType.OK:
+        return result['icon']
+    return None
+
+
+def ask_color(current):
+    dlg = Gtk.ColorChooserDialog(title='Group Colour and Transparency')
+    dlg.set_use_alpha(True)
+    dlg.set_keep_above(True)
+    dlg.set_position(Gtk.WindowPosition.MOUSE)
+    rgba = Gdk.RGBA()
+    rgba.red, rgba.green, rgba.blue, rgba.alpha = current
+    dlg.set_rgba(rgba)
+    resp = dlg.run()
+    c = dlg.get_rgba()
+    dlg.destroy()
+    if resp != Gtk.ResponseType.OK:
+        return None
+    return [c.red, c.green, c.blue, c.alpha]
+
+
+def ask_yes_no(text, secondary, yes_label):
+    dlg = Gtk.MessageDialog(message_type=Gtk.MessageType.QUESTION, text=text)
+    dlg.format_secondary_text(secondary)
+    dlg.add_buttons('_Cancel', Gtk.ResponseType.CANCEL, yes_label, Gtk.ResponseType.OK)
+    dlg.set_keep_above(True)
+    dlg.set_position(Gtk.WindowPosition.MOUSE)
+    resp = dlg.run()
+    dlg.destroy()
+    return resp == Gtk.ResponseType.OK
+
+
+# ---------------------------------------------------------------- group window
+
+class GroupWindow(Gtk.Window):
+
+    def __init__(self, app, group):
+        super().__init__(type=Gtk.WindowType.TOPLEVEL)
+        self.app = app
+        self.g = group
+        self.expanded = False
+        self.offset = (0, 0)          # anchor minus window position while open
+        self.expand_id = 0
+        self.collapse_id = 0
+        self.move_id = 0
+        self.refresh_id = 0
+        self.user_moving = False
+        self.dragging_out = False
+        self.menu_open = False
+        self.monitor = None
+        self.menu = None
+
+        self.set_title('Desktop Grouper')
+        self.set_wmclass('desktop-grouper', 'Desktop-grouper')
+        self.set_decorated(False)
+        self.set_resizable(False)
+        self.set_skip_taskbar_hint(True)
+        self.set_skip_pager_hint(True)
+        self.set_accept_focus(False)
+        self.set_focus_on_map(False)
+        self.set_keep_below(True)
+        self.stick()
+        screen = self.get_screen()
+        visual = screen.get_rgba_visual()
+        if visual is not None:
+            self.set_visual(visual)
+        self.set_app_paintable(True)
+        self.add_events(Gdk.EventMask.ENTER_NOTIFY_MASK | Gdk.EventMask.LEAVE_NOTIFY_MASK |
+                        Gdk.EventMask.BUTTON_PRESS_MASK)
+
+        # Closed look: one icon with the name underneath.
+        self.cbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+        self.cbox.set_margin_top(4)
+        self.cbox.set_margin_bottom(4)
+        self.cbox.set_margin_start(4)
+        self.cbox.set_margin_end(4)
+        self.cimage = Gtk.Image()
+        self.clabel = Gtk.Label()
+        self.clabel.set_line_wrap(True)
+        self.clabel.set_lines(2)
+        self.clabel.set_ellipsize(Pango.EllipsizeMode.END)
+        self.clabel.set_justify(Gtk.Justification.CENTER)
+        self.clabel.set_max_width_chars(11)
+        self.clabel.set_width_chars(11)
+        self.clabel.get_style_context().add_class('dg-label')
+        self.cbox.pack_start(self.cimage, False, False, 0)
+        self.cbox.pack_start(self.clabel, False, False, 0)
+
+        # Open look: a title and a grid of icons.
+        self.ebox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        self.ebox.set_margin_top(6)
+        self.ebox.set_margin_bottom(8)
+        self.ebox.set_margin_start(8)
+        self.ebox.set_margin_end(8)
+        self.ebox.set_size_request(150, -1)
+        header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.himage = Gtk.Image()
+        self.hlabel = Gtk.Label(xalign=0)
+        self.hlabel.set_ellipsize(Pango.EllipsizeMode.END)
+        self.hlabel.get_style_context().add_class('dg-title')
+        header.pack_start(self.himage, False, False, 0)
+        header.pack_start(self.hlabel, True, True, 0)
+        self.ebox.pack_start(header, False, False, 0)
+
+        self.store = Gtk.ListStore(GdkPixbuf.Pixbuf, str, str, str)
+        self.store.set_sort_column_id(1, Gtk.SortType.ASCENDING)
+        self.store.set_sort_func(1, self._sort_func, None)
+        self.view = Gtk.IconView.new_with_model(self.store)
+        self.view.set_pixbuf_column(0)
+        self.view.set_text_column(1)
+        self.view.set_tooltip_column(3)
+        self.view.set_item_width(ITEM_WIDTH)
+        self.view.set_item_padding(4)
+        self.view.set_margin(2)
+        self.view.set_spacing(2)
+        self.view.set_row_spacing(2)
+        self.view.set_column_spacing(2)
+        self.view.set_selection_mode(Gtk.SelectionMode.MULTIPLE)
+        self.view.get_style_context().add_class('dg-view')
+        self.view.enable_model_drag_source(Gdk.ModifierType.BUTTON1_MASK, URI_TARGETS,
+                                           Gdk.DragAction.MOVE | Gdk.DragAction.COPY |
+                                           Gdk.DragAction.LINK)
+        self.view.connect('drag-data-get', self.on_view_drag_data_get)
+        self.view.connect('drag-begin', self.on_view_drag_begin)
+        self.view.connect('drag-end', self.on_view_drag_end)
+        self.view.connect('item-activated', self.on_item_activated)
+        self.view.connect('button-press-event', self.on_view_button_press)
+
+        self.scroller = Gtk.ScrolledWindow()
+        self.scroller.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        self.scroller.set_propagate_natural_width(True)
+        self.scroller.set_propagate_natural_height(True)
+        self.scroller.set_max_content_height(MAX_VISIBLE_HEIGHT)
+        self.scroller.set_shadow_type(Gtk.ShadowType.NONE)
+        self.scroller.get_style_context().add_class('dg-scroller')
+        self.scroller.add(self.view)
+        self.ebox.pack_start(self.scroller, True, True, 0)
+
+        self.hint = Gtk.Label(label='Drag icons here')
+        self.hint.get_style_context().add_class('dg-hint')
+        self.hint.set_margin_top(10)
+        self.hint.set_margin_bottom(10)
+        self.ebox.pack_start(self.hint, False, False, 0)
+
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        outer.pack_start(self.cbox, False, False, 0)
+        outer.pack_start(self.ebox, False, False, 0)
+        self.add(outer)
+
+        # Accept drops anywhere on the window.
+        self.drag_dest_set(Gtk.DestDefaults.MOTION, URI_TARGETS,
+                           Gdk.DragAction.MOVE | Gdk.DragAction.COPY | Gdk.DragAction.LINK)
+        self.connect('drag-motion', self.on_drag_motion)
+        self.connect('drag-leave', self.on_drag_leave)
+        self.connect('drag-drop', self.on_drag_drop)
+        self.connect('drag-data-received', self.on_drag_data_received)
+
+        self.connect('draw', self.on_draw)
+        self.connect('enter-notify-event', self.on_enter)
+        self.connect('leave-notify-event', self.on_leave)
+        self.connect('button-press-event', self.on_button_press)
+        self.connect('configure-event', self.on_configure)
+
+        self.update_header()
+        self.watch_folder()
+        self.refresh()
+        outer.show_all()
+        self.ebox.hide()
+        self.move(self.g['x'], self.g['y'])
+
+    # ---------- data
+
+    @property
+    def folder(self):
+        return self.g['folder']
+
+    def _sort_func(self, model, a, b, _data):
+        na = (model.get_value(a, 1) or '').lower()
+        nb = (model.get_value(b, 1) or '').lower()
+        return (na > nb) - (na < nb)
+
+    def update_header(self):
+        name = self.g['name']
+        self.clabel.set_text(name)
+        self.hlabel.set_text(name)
+        self.cimage.set_from_pixbuf(pixbuf_for_group_icon(self.g['icon'], GROUP_ICON_SIZE))
+        self.himage.set_from_pixbuf(pixbuf_for_group_icon(self.g['icon'], 22))
+        self.cbox.set_tooltip_text(name)
+        self.queue_draw()
+
+    def watch_folder(self):
+        if self.monitor is not None:
+            self.monitor.cancel()
+        os.makedirs(self.folder, exist_ok=True)
+        self.monitor = Gio.File.new_for_path(self.folder).monitor_directory(
+            Gio.FileMonitorFlags.WATCH_MOVES, None)
+        self.monitor.connect('changed', lambda *a: self.schedule_refresh())
+
+    def schedule_refresh(self):
+        if self.refresh_id:
+            GLib.source_remove(self.refresh_id)
+        self.refresh_id = GLib.timeout_add(200, self._refresh_timeout)
+
+    def _refresh_timeout(self):
+        self.refresh_id = 0
+        self.refresh()
+        return False
+
+    def item_paths(self):
+        try:
+            names = os.listdir(self.folder)
+        except OSError:
+            return []
+        return [os.path.join(self.folder, n) for n in names if not n.startswith('.')]
+
+    def _thumb_ready(self, path, pb):
+        if pb is not None:
+            for row in self.store:
+                if row[2] == path:
+                    row[0] = pb
+                    break
+        return False
+
+    def refresh(self):
+        self.store.clear()
+        paths = self.item_paths()
+        for path in paths:
+            pb, name, job = item_details(path)
+            tip = GLib.markup_escape_text(name)
+            if os.path.islink(path):
+                tip += '\n<small>Shortcut to %s</small>' % GLib.markup_escape_text(
+                    os.readlink(path))
+            self.store.append([pb, name, path, tip])
+            if job is not None:
+                request_thumbnail(*job, lambda pb, p=path: self._thumb_ready(p, pb))
+        n = len(paths)
+        cols = min(MAX_COLUMNS, max(2, math.ceil(math.sqrt(n)))) if n else 2
+        self.view.set_columns(cols)
+        self.scroller.set_visible(n > 0)
+        self.hint.set_visible(n == 0)
+        if self.expanded:
+            self.place_expanded()
+
+    # ---------- drawing
+
+    def on_draw(self, _w, cr):
+        cr.set_operator(cairo.OPERATOR_SOURCE)
+        cr.set_source_rgba(0, 0, 0, 0)
+        cr.paint()
+        cr.set_operator(cairo.OPERATOR_OVER)
+        if self.expanded:
+            w = self.get_allocated_width()
+            h = self.get_allocated_height()
+            r = 10
+            cr.new_sub_path()
+            cr.arc(w - r - 0.5, r + 0.5, r, -math.pi / 2, 0)
+            cr.arc(w - r - 0.5, h - r - 0.5, r, 0, math.pi / 2)
+            cr.arc(r + 0.5, h - r - 0.5, r, math.pi / 2, math.pi)
+            cr.arc(r + 0.5, r + 0.5, r, math.pi, 3 * math.pi / 2)
+            cr.close_path()
+            cr.set_source_rgba(*self.g['color'])
+            cr.fill_preserve()
+            cr.set_source_rgba(1, 1, 1, 0.18)
+            cr.set_line_width(1)
+            cr.stroke()
+        return False
+
+    # ---------- open / close on hover
+
+    def pointer_inside(self):
+        gdkwin = self.get_window()
+        if gdkwin is None:
+            return False
+        rect = gdkwin.get_frame_extents()
+        x, y = pointer_position()
+        return rect.x <= x < rect.x + rect.width and rect.y <= y < rect.y + rect.height
+
+    def cancel_timers(self):
+        if self.expand_id:
+            GLib.source_remove(self.expand_id)
+            self.expand_id = 0
+        if self.collapse_id:
+            GLib.source_remove(self.collapse_id)
+            self.collapse_id = 0
+
+    def on_enter(self, _w, event):
+        if event.detail == Gdk.NotifyType.INFERIOR:
+            return False
+        self.cancel_timers()
+        if not self.expanded:
+            self.expand_id = GLib.timeout_add(EXPAND_DELAY_MS, self._expand_timeout)
+        return False
+
+    def on_leave(self, _w, event):
+        if event.detail == Gdk.NotifyType.INFERIOR:
+            return False
+        self.schedule_collapse()
+        return False
+
+    def _expand_timeout(self):
+        self.expand_id = 0
+        if self.pointer_inside():
+            self.expand()
+        return False
+
+    def schedule_collapse(self, delay=COLLAPSE_DELAY_MS):
+        if self.expand_id:
+            GLib.source_remove(self.expand_id)
+            self.expand_id = 0
+        if self.collapse_id:
+            GLib.source_remove(self.collapse_id)
+        self.collapse_id = GLib.timeout_add(delay, self._collapse_timeout)
+
+    def _collapse_timeout(self):
+        self.collapse_id = 0
+        if not self.expanded:
+            return False
+        if (self.menu_open or self.dragging_out or self.user_moving or
+                self.app.busy > 0):
+            self.collapse_id = GLib.timeout_add(COLLAPSE_DELAY_MS, self._collapse_timeout)
+            return False
+        if self.pointer_inside():
+            return False   # a later leave event will try again
+        self.collapse()
+        return False
+
+    def expand(self):
+        if self.expanded:
+            return
+        self.expanded = True
+        self.cbox.hide()
+        self.ebox.show()
+        self.view.unselect_all()
+        self.place_expanded()
+        self.queue_draw()
+
+    def place_expanded(self):
+        _min, nat = self.get_preferred_size()
+        w, h = nat.width, nat.height
+        ax, ay = self.g['x'], self.g['y']
+        wa = workarea_at(ax, ay)
+        x, y = ax, ay
+        if x + w > wa.x + wa.width:
+            x = max(wa.x, wa.x + wa.width - w)
+        if y + h > wa.y + wa.height:
+            y = max(wa.y, wa.y + wa.height - h)
+        self.offset = (ax - x, ay - y)
+        self.move(x, y)
+        self.resize(w, h)
+
+    def collapse(self):
+        if not self.expanded:
+            return
+        self.expanded = False
+        self.ebox.hide()
+        self.cbox.show()
+        self.offset = (0, 0)
+        self.move(self.g['x'], self.g['y'])
+        self.resize(1, 1)
+        self.queue_draw()
+
+    # ---------- moving the window
+
+    def on_button_press(self, _w, event):
+        if event.type != Gdk.EventType.BUTTON_PRESS:
+            return False
+        if event.button == 3:
+            self.show_group_menu(event)
+            return True
+        if event.button == 1 and not self.g.get('locked'):
+            self.user_moving = True
+            self.begin_move_drag(event.button, int(event.x_root), int(event.y_root),
+                                 event.time)
+            self.schedule_move_check()
+            return True
+        return False
+
+    def on_configure(self, _w, _event):
+        if self.user_moving:
+            self.schedule_move_check()
+        return False
+
+    def schedule_move_check(self):
+        if self.move_id:
+            GLib.source_remove(self.move_id)
+        self.move_id = GLib.timeout_add(300, self._move_check)
+
+    def _move_check(self):
+        self.move_id = 0
+        seat = Gdk.Display.get_default().get_default_seat()
+        gdkwin = self.get_window()
+        if gdkwin is not None:
+            _win, _x, _y, mask = gdkwin.get_device_position(seat.get_pointer())
+            if mask & Gdk.ModifierType.BUTTON1_MASK:
+                self.move_id = GLib.timeout_add(300, self._move_check)
+                return False
+        self.user_moving = False
+        wx, wy = self.get_position()
+        ax, ay = wx + self.offset[0], wy + self.offset[1]
+        ax, ay = self.app.snap(ax, ay)
+        if (ax, ay) != (self.g['x'], self.g['y']):
+            self.g['x'], self.g['y'] = ax, ay
+            self.app.save()
+        if self.expanded:
+            self.place_expanded()
+        else:
+            self.move(ax, ay)
+        return False
+
+    # ---------- dropping icons in
+
+    def on_drag_motion(self, _w, _ctx, _x, _y, _time):
+        if self.collapse_id:
+            GLib.source_remove(self.collapse_id)
+            self.collapse_id = 0
+        if not self.expanded and not self.dragging_out:
+            self.expand()
+        return True
+
+    def on_drag_leave(self, _w, _ctx, _time):
+        self.schedule_collapse()
+
+    def on_drag_drop(self, _w, ctx, _x, _y, time):
+        target = self.drag_dest_find_target(ctx, None)
+        if target is None or target.name() == 'NONE':
+            return False
+        self.drag_get_data(ctx, target, time)
+        return True
+
+    def on_drag_data_received(self, _w, ctx, _x, _y, data, _info, time):
+        uris = data.get_uris() or []
+        added = self.take_uris(uris)
+        # Never ask the source program to delete anything: we already moved
+        # what needed moving ourselves.
+        Gtk.drag_finish(ctx, added > 0, False, time)
+
+    def take_uris(self, uris):
+        desk = desktop_dir()
+        added = 0
+        problems = []
+        for uri in uris:
+            path = Gio.File.new_for_uri(uri).get_path()
+            if not path:
+                problems.append('%s (not a local file)' % uri)
+                continue
+            path = os.path.abspath(path.rstrip('/'))
+            src_parent = parent_dir(path)
+            if src_parent == self.folder or path == self.folder:
+                continue
+            if not os.path.lexists(path):
+                continue
+            target = unique_path(self.folder, os.path.basename(path))
+            try:
+                if src_parent == desk or self.app.is_group_folder(src_parent):
+                    shutil.move(path, target)
+                else:
+                    os.symlink(path, target)
+                added += 1
+            except OSError as e:
+                problems.append('%s: %s' % (os.path.basename(path), e.strerror or e))
+        self.refresh()
+        if problems:
+            self.app.busy += 1
+            show_error('Some items could not be added to “%s”.' % self.g['name'],
+                       '\n'.join(problems))
+            self.app.busy -= 1
+        return added
+
+    # ---------- dragging icons out
+
+    def selected_paths(self):
+        paths = []
+        for tp in self.view.get_selected_items():
+            it = self.store.get_iter(tp)
+            paths.append(self.store.get_value(it, 2))
+        return paths
+
+    def on_view_drag_begin(self, _w, _ctx):
+        self.dragging_out = True
+
+    def on_view_drag_end(self, _w, _ctx):
+        self.dragging_out = False
+        self.schedule_refresh()
+        self.schedule_collapse()
+
+    def on_view_drag_data_get(self, _w, _ctx, data, _info, _time):
+        uris = [Gio.File.new_for_path(p).get_uri() for p in self.selected_paths()]
+        data.set_uris(uris)
+
+    # ---------- opening and item menu
+
+    def on_item_activated(self, _view, tree_path):
+        it = self.store.get_iter(tree_path)
+        path = self.store.get_value(it, 2)
+        self.open_item(path)
+
+    def open_item(self, path):
+        try:
+            open_path(path)
+        except GLib.Error as e:
+            self.app.busy += 1
+            show_error('Could not open “%s”.' % os.path.basename(path), e.message)
+            self.app.busy -= 1
+
+    def on_view_button_press(self, view, event):
+        if event.type == Gdk.EventType.BUTTON_PRESS and event.button == 3:
+            tp = view.get_path_at_pos(int(event.x), int(event.y))
+            if tp is None:
+                self.show_group_menu(event)
+            else:
+                if not view.path_is_selected(tp):
+                    view.unselect_all()
+                    view.select_path(tp)
+                self.show_item_menu(event)
+            return True
+        return False
+
+    def popup(self, menu, event):
+        self.menu = menu
+        self.menu_open = True
+        menu.attach_to_widget(self, None)
+        menu.show_all()
+
+        def done(_m):
+            self.menu_open = False
+            self.schedule_collapse()
+        menu.connect('deactivate', done)
+        menu.popup_at_pointer(event)
+
+    def show_item_menu(self, event):
+        paths = self.selected_paths()
+        if not paths:
+            return
+        menu = Gtk.Menu()
+
+        def add(label, cb):
+            mi = Gtk.MenuItem.new_with_mnemonic(label)
+            mi.connect('activate', lambda *_: cb())
+            menu.append(mi)
+
+        add('_Open', lambda: [self.open_item(p) for p in paths])
+        add('Move to _Desktop', lambda: self.move_items_to_desktop(paths))
+        others = [w for w in self.app.windows.values() if w is not self]
+        if others:
+            sub = Gtk.Menu()
+            for w in sorted(others, key=lambda w: w.g['name'].lower()):
+                mi = Gtk.MenuItem(label=w.g['name'])
+                mi.connect('activate', lambda _m, w=w: self.move_items_to_group(paths, w))
+                sub.append(mi)
+            mi = Gtk.MenuItem.new_with_mnemonic('Move to _Group')
+            mi.set_submenu(sub)
+            menu.append(mi)
+        menu.append(Gtk.SeparatorMenuItem())
+        if all(os.path.islink(p) for p in paths):
+            add('_Remove Shortcut', lambda: self.remove_items(paths))
+        else:
+            add('Move to _Trash', lambda: self.remove_items(paths))
+        self.popup(menu, event)
+
+    def move_items_to_desktop(self, paths):
+        desk = desktop_dir()
+        os.makedirs(desk, exist_ok=True)
+        for p in paths:
+            try:
+                shutil.move(p, unique_path(desk, os.path.basename(p)))
+            except OSError as e:
+                show_error('Could not move “%s”.' % os.path.basename(p), str(e))
+        self.refresh()
+
+    def move_items_to_group(self, paths, other):
+        for p in paths:
+            try:
+                shutil.move(p, unique_path(other.folder, os.path.basename(p)))
+            except OSError as e:
+                show_error('Could not move “%s”.' % os.path.basename(p), str(e))
+        self.refresh()
+        other.refresh()
+
+    def remove_items(self, paths):
+        for p in paths:
+            try:
+                if os.path.islink(p):
+                    os.unlink(p)
+                else:
+                    Gio.File.new_for_path(p).trash(None)
+            except (OSError, GLib.Error) as e:
+                msg = e.message if isinstance(e, GLib.Error) else str(e)
+                show_error('Could not remove “%s”.' % os.path.basename(p), msg)
+        self.refresh()
+
+    # ---------- group menu
+
+    def show_group_menu(self, event):
+        menu = Gtk.Menu()
+
+        def add(label, cb):
+            mi = Gtk.MenuItem.new_with_mnemonic(label)
+            mi.connect('activate', lambda *_: cb())
+            menu.append(mi)
+
+        def add_check(label, active, cb):
+            mi = Gtk.CheckMenuItem.new_with_mnemonic(label)
+            mi.set_active(active)
+            mi.connect('toggled', lambda m: cb(m.get_active()))
+            menu.append(mi)
+
+        add('_New Group Window', self.app.new_group_at_pointer)
+        menu.append(Gtk.SeparatorMenuItem())
+        add('_Rename…', self.do_rename)
+        add('Change _Icon…', self.do_change_icon)
+        add('_Colour and Transparency…', self.do_change_color)
+        add_check('_Lock Position', bool(self.g.get('locked')), self.set_locked)
+        add_check('_Snap to Grid (all groups)', self.app.settings['snap'], self.app.set_snap)
+        menu.append(Gtk.SeparatorMenuItem())
+        add('_Open Group Folder', lambda: self.open_item(self.folder))
+        add('Move All Icons to _Desktop', lambda: self.move_items_to_desktop(self.item_paths()))
+        menu.append(Gtk.SeparatorMenuItem())
+        add('_Delete Group…', self.do_delete)
+        menu.append(Gtk.SeparatorMenuItem())
+        self.app.updater.add_menu_items(menu)
+        menu.append(Gtk.SeparatorMenuItem())
+        add('_Quit Desktop Grouper', self.app.quit_all)
+        self.popup(menu, event)
+
+    def do_rename(self):
+        self.app.busy += 1
+        name = ask_text('Rename Group', 'Group name:', self.g['name'])
+        self.app.busy -= 1
+        if not name or name == self.g['name']:
+            return
+        new_folder = unique_path(GROUPS_ROOT, safe_name(name))
+        try:
+            if self.monitor is not None:
+                self.monitor.cancel()
+                self.monitor = None
+            shutil.move(self.folder, new_folder)
+            self.g['folder'] = new_folder
+        except OSError as e:
+            show_error('Could not rename the group folder.', str(e))
+        self.g['name'] = name
+        self.app.save()
+        self.watch_folder()
+        self.update_header()
+        self.refresh()
+
+    def do_change_icon(self):
+        self.app.busy += 1
+        icon = ask_icon(self.g['icon'])
+        self.app.busy -= 1
+        if icon:
+            self.g['icon'] = icon
+            self.app.save()
+            self.update_header()
+
+    def do_change_color(self):
+        self.app.busy += 1
+        color = ask_color(self.g['color'])
+        self.app.busy -= 1
+        if color:
+            self.g['color'] = color
+            self.app.save()
+            self.queue_draw()
+
+    def set_locked(self, locked):
+        self.g['locked'] = locked
+        self.app.save()
+
+    def do_delete(self):
+        n = len(self.item_paths())
+        if n:
+            secondary = ('Its %d icon%s will be put back on your desktop.'
+                         % (n, '' if n == 1 else 's'))
+        else:
+            secondary = 'The group is empty.'
+        self.app.busy += 1
+        ok = ask_yes_no('Delete the group “%s”?' % self.g['name'], secondary, '_Delete Group')
+        self.app.busy -= 1
+        if not ok:
+            return
+        self.move_items_to_desktop(self.item_paths())
+        if self.item_paths():
+            return  # something couldn't be moved; keep the group so nothing is lost
+        if self.monitor is not None:
+            self.monitor.cancel()
+        try:
+            os.rmdir(self.folder)
+        except OSError:
+            pass  # hidden files left inside; leave the folder alone
+        self.app.remove_group(self)
+
+
+# ---------------------------------------------------------------- application
+
+def version_tuple(text):
+    return tuple(int(n) for n in re.findall(r'\d+', text or '')[:4])
+
+
+class Updater:
+    """Checks GitHub for a newer release and installs it on request."""
+
+    def __init__(self, app):
+        self.app = app
+        self.state = 'unknown'   # unknown, checking, current, available, failed, installing
+        self.latest = None       # version text of the newest release, e.g. '1.2.0'
+        self.deb_url = None
+        self.deb_name = None
+        self.deb_digest = None   # 'sha256:...' when GitHub provides it
+        self.progress = None
+
+    def start(self):
+        GLib.timeout_add_seconds(10, lambda: (self.check(), False)[1])
+        GLib.timeout_add_seconds(UPDATE_CHECK_HOURS * 3600,
+                                 lambda: (self.check(), True)[1])
+
+    # ---------- checking
+
+    def check(self):
+        if self.state in ('checking', 'installing'):
+            return
+        self.state = 'checking'
+        threading.Thread(target=self._check_thread, daemon=True).start()
+
+    def _check_thread(self):
+        try:
+            req = urllib.request.Request(LATEST_RELEASE_API, headers={
+                'Accept': 'application/vnd.github+json',
+                'User-Agent': 'desktop-grouper/' + VERSION})
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                data = json.load(resp)
+            result = ('ok', data)
+        except Exception as e:   # no internet, GitHub down, etc.
+            result = ('error', str(e))
+        GLib.idle_add(self._check_done, result)
+
+    def _check_done(self, result):
+        kind, data = result
+        if kind != 'ok':
+            log('Update check failed: %s' % data)
+            self.state = 'failed'
+            return False
+        tag = data.get('tag_name') or ''
+        asset = None
+        for a in data.get('assets', []):
+            if a.get('name', '').endswith('_all.deb'):
+                asset = a
+                break
+        self.latest = tag.lstrip('vV')
+        if asset and version_tuple(self.latest) > version_tuple(VERSION):
+            self.deb_url = asset.get('browser_download_url')
+            self.deb_name = asset.get('name')
+            self.deb_digest = asset.get('digest')
+            self.state = 'available'
+        else:
+            self.state = 'current'
+        return False
+
+    # ---------- menu
+
+    def add_menu_items(self, menu):
+        def item(label, cb=None, bold=False):
+            mi = Gtk.MenuItem.new_with_label(label)
+            if bold:
+                mi.get_child().set_markup('<b>%s</b>' % GLib.markup_escape_text(label))
+            if cb is None:
+                mi.set_sensitive(False)
+            else:
+                mi.connect('activate', lambda *_: cb())
+            menu.append(mi)
+
+        item('Desktop Grouper %s' % VERSION)
+        if self.state == 'available':
+            item('Update to version %s…' % self.latest, self.install, bold=True)
+        elif self.state == 'current':
+            item('✓ Up to date')
+            item('Check for Updates', self.check)
+        elif self.state in ('checking', 'unknown'):
+            item('Checking for updates…')
+        elif self.state == 'installing':
+            item('Updating…')
+        else:
+            item('Couldn’t check for updates — Try Again', self.check)
+        item('Open GitHub Page', lambda: Gtk.show_uri_on_window(
+            None, GITHUB_URL, Gdk.CURRENT_TIME))
+
+    # ---------- installing
+
+    def install(self):
+        self.app.busy += 1
+        ok = ask_yes_no(
+            'Update Desktop Grouper to version %s?' % self.latest,
+            'The update will be downloaded from GitHub and installed. You will be '
+            'asked for your password. Your groups and their icons are not affected.',
+            '_Update')
+        self.app.busy -= 1
+        if not ok:
+            return
+        self.state = 'installing'
+        self.show_progress('Downloading the update…')
+        threading.Thread(target=self._download_thread, daemon=True).start()
+
+    def show_progress(self, text):
+        if self.progress is None:
+            win = Gtk.Window(title='Desktop Grouper')
+            win.set_keep_above(True)
+            win.set_position(Gtk.WindowPosition.MOUSE)
+            win.set_resizable(False)
+            win.set_deletable(False)
+            box = Gtk.Box(spacing=12)
+            box.set_border_width(16)
+            spinner = Gtk.Spinner()
+            spinner.start()
+            self.progress_label = Gtk.Label()
+            box.pack_start(spinner, False, False, 0)
+            box.pack_start(self.progress_label, False, False, 0)
+            win.add(box)
+            win.show_all()
+            self.progress = win
+        self.progress_label.set_text(text)
+
+    def hide_progress(self):
+        if self.progress is not None:
+            self.progress.destroy()
+            self.progress = None
+
+    def _download_thread(self):
+        folder = os.path.join(GLib.get_user_cache_dir(), 'desktop-grouper')
+        path = os.path.join(folder, os.path.basename(self.deb_name))
+        try:
+            os.makedirs(folder, exist_ok=True)
+            req = urllib.request.Request(self.deb_url, headers={
+                'User-Agent': 'desktop-grouper/' + VERSION})
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                data = resp.read()
+            if self.deb_digest and self.deb_digest.startswith('sha256:'):
+                if hashlib.sha256(data).hexdigest() != self.deb_digest[7:]:
+                    raise ValueError('the downloaded file is damaged (checksum mismatch)')
+            if not data.startswith(b'!<arch>'):
+                raise ValueError('the downloaded file is not a .deb package')
+            with open(path, 'wb') as f:
+                f.write(data)
+            GLib.idle_add(self._run_installer, path)
+        except Exception as e:
+            GLib.idle_add(self._failed, 'The update could not be downloaded.', str(e))
+
+    def _run_installer(self, path):
+        self.show_progress('Installing the update…')
+        try:
+            proc = Gio.Subprocess.new(
+                ['pkexec', '/usr/bin/apt-get', 'install', '-y', '--allow-downgrades', path],
+                Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_MERGE)
+        except GLib.Error as e:
+            self._failed('The installer could not be started.', e.message)
+            return False
+        proc.communicate_utf8_async(None, None, self._installer_done)
+        return False
+
+    def _installer_done(self, proc, res):
+        try:
+            _ok, out, _err = proc.communicate_utf8_finish(res)
+        except GLib.Error as e:
+            out = e.message
+        status = proc.get_exit_status() if proc.get_if_exited() else -1
+        if status == 0:
+            self.hide_progress()
+            log('Updated to %s' % self.latest)
+            # Start the new version a moment after this one has closed.
+            GLib.spawn_async(['/bin/sh', '-c', 'sleep 2; exec desktop-grouper'],
+                             flags=GLib.SpawnFlags.SEARCH_PATH)
+            self.app.quit_all()
+        elif status in (126, 127):
+            self._failed('The update was cancelled.', 'No changes were made.')
+        else:
+            log('Update install failed (%s): %s' % (status, out))
+            lines = (out or '').strip().splitlines()
+            self._failed('The update could not be installed.', '\n'.join(lines[-6:]))
+
+    def _failed(self, text, detail):
+        self.hide_progress()
+        self.state = 'available' if self.deb_url else 'failed'
+        self.app.busy += 1
+        show_error(text, detail)
+        self.app.busy -= 1
+        return False
+
+
+class App(Gtk.Application):
+
+    def __init__(self):
+        super().__init__(application_id=APP_ID,
+                         flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
+        self.windows = {}
+        self.groups = []
+        self.settings = {'snap': False, 'grid': 24}
+        self.started = False
+        self.busy = 0
+        self.updater = Updater(self)
+
+    def do_startup(self):
+        Gtk.Application.do_startup(self)
+        self.hold()
+        provider = Gtk.CssProvider()
+        provider.load_from_data(CSS)
+        Gtk.StyleContext.add_provider_for_screen(
+            Gdk.Screen.get_default(), provider,
+            Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        os.makedirs(GROUPS_ROOT, exist_ok=True)
+        self.load()
+        self.updater.start()
+
+    def do_command_line(self, command_line):
+        args = command_line.get_arguments()[1:]
+        if '--quit' in args:
+            self.quit_all()
+            return 0
+        if not self.started:
+            self.started = True
+            for g in self.groups:
+                self.open_window(g)
+        if '--new' in args:
+            GLib.idle_add(lambda: (self.new_group_at_pointer(), False)[1])
+        return 0
+
+    # ---------- storage
+
+    def load(self):
+        try:
+            with open(CONFIG_FILE, encoding='utf-8') as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            data = {}
+        self.settings.update(data.get('settings', {}))
+        self.groups = []
+        for g in data.get('groups', []):
+            if not g.get('folder'):
+                continue
+            g.setdefault('id', uuid.uuid4().hex)
+            g.setdefault('name', os.path.basename(g['folder']))
+            g.setdefault('icon', DEFAULT_ICON)
+            g.setdefault('color', list(DEFAULT_COLOR))
+            g.setdefault('locked', False)
+            g['x'], g['y'] = self.clamp(int(g.get('x', 100)), int(g.get('y', 100)))
+            self.groups.append(g)
+
+    def save(self):
+        os.makedirs(CONFIG_DIR, exist_ok=True)
+        data = {'version': 1, 'settings': self.settings, 'groups': self.groups}
+        tmp = CONFIG_FILE + '.tmp'
+        with open(tmp, 'w', encoding='utf-8') as f:
+            json.dump(data, f, indent=2)
+        os.replace(tmp, CONFIG_FILE)
+
+    # ---------- groups
+
+    def is_group_folder(self, path):
+        path = os.path.abspath(path)
+        return any(os.path.abspath(g['folder']) == path for g in self.groups)
+
+    def open_window(self, g):
+        w = GroupWindow(self, g)
+        self.windows[g['id']] = w
+        w.show()
+        return w
+
+    def new_group_at_pointer(self):
+        x, y = pointer_position()
+        self.busy += 1
+        name = ask_text('New Group Window', 'Name for the new group:', 'New Group')
+        self.busy -= 1
+        if not name:
+            return
+        folder = unique_path(GROUPS_ROOT, safe_name(name))
+        os.makedirs(folder, exist_ok=True)
+        gx, gy = self.snap(*self.clamp(x - 52, y - 30))
+        g = {'id': uuid.uuid4().hex, 'name': name, 'folder': folder,
+             'icon': DEFAULT_ICON, 'color': list(DEFAULT_COLOR),
+             'locked': False, 'x': gx, 'y': gy}
+        self.groups.append(g)
+        self.save()
+        self.open_window(g)
+
+    def remove_group(self, win):
+        self.groups = [g for g in self.groups if g['id'] != win.g['id']]
+        self.windows.pop(win.g['id'], None)
+        self.save()
+        win.destroy()
+
+    def clamp(self, x, y):
+        wa = workarea_at(x, y)
+        x = min(max(x, wa.x), wa.x + wa.width - 110)
+        y = min(max(y, wa.y), wa.y + wa.height - 110)
+        return x, y
+
+    def snap(self, x, y):
+        if not self.settings.get('snap'):
+            return int(x), int(y)
+        grid = max(4, int(self.settings.get('grid', 24)))
+        wa = workarea_at(x, y)
+        x = wa.x + round((x - wa.x) / grid) * grid
+        y = wa.y + round((y - wa.y) / grid) * grid
+        return int(x), int(y)
+
+    def set_snap(self, on):
+        self.settings['snap'] = on
+        if on:
+            for w in self.windows.values():
+                w.g['x'], w.g['y'] = self.snap(w.g['x'], w.g['y'])
+                if w.expanded:
+                    w.place_expanded()
+                else:
+                    w.move(w.g['x'], w.g['y'])
+        self.save()
+
+    def quit_all(self):
+        for w in list(self.windows.values()):
+            w.destroy()
+        self.windows.clear()
+        for w in Gtk.Window.list_toplevels():   # any open dialogs too
+            w.destroy()
+        self.release()
+        self.quit()
+
+
+def main():
+    if '--version' in sys.argv:
+        print('Desktop Grouper', VERSION)
+        return 0
+    if '--help' in sys.argv or '-h' in sys.argv:
+        print('Usage: desktop-grouper [--new | --quit | --version]\n'
+              '  (no option)  start Desktop Grouper and show your groups\n'
+              '  --new        create a new group window at the mouse pointer\n'
+              '  --quit       close Desktop Grouper')
+        return 0
+    app = App()
+    return app.run(sys.argv)
+
+
+if __name__ == '__main__':
+    sys.exit(main())

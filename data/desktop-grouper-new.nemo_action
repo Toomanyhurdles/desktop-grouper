@@ -1,0 +1,8 @@
+[Nemo Action]
+Name=New Group Window
+Comment=Create a Desktop Grouper window here
+Exec=desktop-grouper --new
+Icon-Name=desktop-grouper
+Selection=None
+Extensions=any;
+Conditions=desktop;

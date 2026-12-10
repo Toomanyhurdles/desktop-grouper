@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Desktop Grouper
+GenericName=Desktop Icon Groups
+Comment=Create a new group window for organising desktop icons
+Exec=desktop-grouper --new
+Icon=desktop-grouper
+Terminal=false
+Categories=Utility;
+Keywords=desktop;icons;groups;fences;organise;organize;
+StartupNotify=false

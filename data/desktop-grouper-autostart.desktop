@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Desktop Grouper
+Comment=Show your desktop icon groups
+Exec=desktop-grouper
+Icon=desktop-grouper
+Terminal=false
+NoDisplay=true
+X-GNOME-Autostart-enabled=true
+X-GNOME-Autostart-Delay=3
