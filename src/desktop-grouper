@@ -24,7 +24,7 @@ from gi.repository import Gtk, Gdk, Gio, GLib, GdkPixbuf, Pango  # noqa: E402
 import cairo  # noqa: E402
 
 APP_ID = 'io.github.toomanyhurdles.DesktopGrouper'
-VERSION = '1.1.4'
+VERSION = '1.1.5'
 GITHUB_REPO = 'Toomanyhurdles/desktop-grouper'
 GITHUB_URL = 'https://github.com/' + GITHUB_REPO
 LATEST_RELEASE_API = 'https://api.github.com/repos/%s/releases/latest' % GITHUB_REPO
@@ -348,17 +348,135 @@ def item_details(path):
     return pixbuf_for_gicon(gicon, ICON_SIZE), name, job
 
 
-def open_path(path):
+# ---------------------------------------------------------------- opening files
+#
+# Opens things the same way the Cinnamon desktop (Nemo) does, so anything that
+# opens from the desktop also opens from a group.
+
+EXECUTABLE_TYPES = (
+    'application/x-executable', 'application/x-pie-executable',
+    'application/x-sharedlib', 'application/vnd.appimage',
+    'application/x-iso9660-appimage',
+)
+
+
+def launch_context(timestamp):
     ctx = Gdk.Display.get_default().get_app_launch_context()
-    if path.endswith('.desktop'):
+    # The timestamp tells the window manager this came from your click, so
+    # the program's window is brought to the front instead of opening
+    # behind other windows.
+    ctx.set_timestamp(timestamp or Gtk.get_current_event_time())
+    return ctx
+
+
+def strip_field_codes(cmd):
+    return re.sub(r'%[fFuUdDnNickvm]', '', cmd).replace('%%', '%').strip()
+
+
+def open_launcher(path, ctx):
+    """A .desktop file: an app launcher or a web link."""
+    kf = GLib.KeyFile()
+    kf.load_from_file(path, GLib.KeyFileFlags.NONE)
+
+    def get(key, default=None):
         try:
-            app = Gio.DesktopAppInfo.new_from_filename(path)
-        except (TypeError, GLib.Error):
-            app = None
-        if app is not None:
-            app.launch([], ctx)
+            return kf.get_string('Desktop Entry', key)
+        except GLib.Error:
+            return default
+
+    if get('Type', 'Application') == 'Link':
+        Gio.AppInfo.launch_default_for_uri(get('URL', ''), ctx)
+        return
+    try:
+        app = Gio.DesktopAppInfo.new_from_filename(path)
+    except (TypeError, GLib.Error):
+        app = None
+    if app is not None:
+        app.launch([], ctx)
+        return
+    # GLib refused it (e.g. a TryExec check failed); run it the way Nemo does.
+    cmd = strip_field_codes(get('Exec', ''))
+    if not cmd:
+        raise OSError('This launcher has no command to run.')
+    workdir = get('Path')
+    flags = Gio.AppInfoCreateFlags.NONE
+    if (get('Terminal', 'false') or '').lower() == 'true':
+        flags = Gio.AppInfoCreateFlags.NEEDS_TERMINAL
+    if workdir:
+        GLib.spawn_async(['/bin/sh', '-c', cmd], working_directory=workdir,
+                         flags=GLib.SpawnFlags.SEARCH_PATH)
+    else:
+        Gio.AppInfo.create_from_commandline(cmd, None, flags).launch([], ctx)
+
+
+def run_program(path, in_terminal=False):
+    folder = os.path.dirname(path)
+    if in_terminal:
+        app = Gio.AppInfo.create_from_commandline(
+            GLib.shell_quote(path), None, Gio.AppInfoCreateFlags.NEEDS_TERMINAL)
+        app.launch([], None)
+    else:
+        GLib.spawn_async([path], working_directory=folder)
+
+
+def ask_script_action(name):
+    """What Nemo asks when you open an executable script."""
+    dlg = Gtk.MessageDialog(message_type=Gtk.MessageType.QUESTION,
+                            text='Do you want to run “%s”, or display its contents?' % name)
+    dlg.format_secondary_text('“%s” is an executable text file.' % name)
+    dlg.add_buttons('Run in _Terminal', 1, '_Display', 2, '_Cancel',
+                    Gtk.ResponseType.CANCEL, '_Run', 3)
+    dlg.set_keep_above(True)
+    dlg.set_position(Gtk.WindowPosition.MOUSE)
+    resp = dlg.run()
+    dlg.destroy()
+    return {1: 'terminal', 2: 'display', 3: 'run'}.get(resp)
+
+
+def choose_app(path, ctype):
+    """No default program: ask which one, like Nemo's 'Open With' dialog."""
+    dlg = Gtk.AppChooserDialog.new_for_content_type(
+        None, Gtk.DialogFlags.MODAL, ctype)
+    dlg.set_heading('Choose a program to open “%s”' % os.path.basename(path))
+    dlg.set_keep_above(True)
+    resp = dlg.run()
+    app = dlg.get_app_info() if resp == Gtk.ResponseType.OK else None
+    dlg.destroy()
+    return app
+
+
+def open_path(path, timestamp=0):
+    ctx = launch_context(timestamp)
+    f = Gio.File.new_for_path(path)
+    if path.endswith('.desktop'):
+        open_launcher(path, ctx)
+        return
+    info = f.query_info('standard::content-type,standard::type,access::can-execute',
+                        Gio.FileQueryInfoFlags.NONE, None)
+    ctype = info.get_content_type() or 'application/octet-stream'
+    if info.get_file_type() == Gio.FileType.DIRECTORY:
+        Gio.AppInfo.launch_default_for_uri(f.get_uri(), ctx)
+        return
+    can_exec = info.get_attribute_boolean('access::can-execute')
+    if can_exec and Gio.content_type_get_mime_type(ctype) in EXECUTABLE_TYPES:
+        run_program(path)                       # programs, AppImages
+        return
+    if can_exec and Gio.content_type_is_a(ctype, 'text/plain'):
+        choice = ask_script_action(os.path.basename(path))
+        if choice == 'run':
+            run_program(path)
             return
-    Gio.AppInfo.launch_default_for_uri(Gio.File.new_for_path(path).get_uri(), ctx)
+        if choice == 'terminal':
+            run_program(path, in_terminal=True)
+            return
+        if choice is None:
+            return
+    app = Gio.AppInfo.get_default_for_type(ctype, False)
+    if app is None:
+        app = choose_app(path, ctype)
+        if app is None:
+            return
+    app.launch([f], ctx)
 
 
 def show_error(text, secondary=None):
@@ -1013,14 +1131,17 @@ class GroupWindow(Gtk.Window):
     def on_item_activated(self, _view, tree_path):
         it = self.store.get_iter(tree_path)
         path = self.store.get_value(it, 2)
-        self.open_item(path)
+        self.open_item(path, Gtk.get_current_event_time())
 
-    def open_item(self, path):
+    def open_item(self, path, timestamp=0):
+        self.app.busy += 1
         try:
-            open_path(path)
-        except GLib.Error as e:
-            self.app.busy += 1
-            show_error('Could not open “%s”.' % os.path.basename(path), e.message)
+            open_path(path, timestamp)
+        except (GLib.Error, OSError, TypeError) as e:
+            msg = getattr(e, 'message', None) or str(e)
+            log('Could not open %s: %s' % (path, msg))
+            show_error('Could not open “%s”.' % os.path.basename(path), msg)
+        finally:
             self.app.busy -= 1
 
     def on_view_button_press(self, view, event):
