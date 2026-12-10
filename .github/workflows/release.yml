@@ -1,10 +1,13 @@
-# When a version tag such as v1.2.0 is pushed, build the .deb and publish
-# a GitHub release with it attached. The in-app updater looks for these.
+# Publishes a GitHub release (with the .deb attached) whenever the VERSION in
+# src/desktop-grouper is new, i.e. no release exists for it yet. The in-app
+# updater looks for these releases. Can also be started by hand from the
+# Actions tab ("Run workflow").
 name: Release
 
 on:
   push:
-    tags: ['v*']
+    branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -15,25 +18,35 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Check the tag matches the version in the program
-        run: |
-          V=$(sed -n "s/^VERSION = '\(.*\)'/\1/p" src/desktop-grouper)
-          if [ "v$V" != "$GITHUB_REF_NAME" ]; then
-            echo "Tag $GITHUB_REF_NAME does not match VERSION $V in src/desktop-grouper"
-            exit 1
-          fi
-
-      - name: Check the program has no syntax errors
-        run: python3 -m py_compile src/desktop-grouper
-
-      - name: Build the .deb
-        run: ./build-deb.sh
-
-      - name: Publish the release
+      - name: Read the version
+        id: v
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          NOTES=release-notes/$GITHUB_REF_NAME.md
-          [ -f "$NOTES" ] || echo "Desktop Grouper ${GITHUB_REF_NAME#v}" > "$NOTES"
-          gh release create "$GITHUB_REF_NAME" desktop-grouper_*_all.deb \
-            --title "Desktop Grouper ${GITHUB_REF_NAME#v}" --notes-file "$NOTES"
+          V=$(sed -n "s/^VERSION = '\(.*\)'/\1/p" src/desktop-grouper)
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          if gh release view "v$V" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release v$V already exists - nothing to do."
+            echo "new=no" >> "$GITHUB_OUTPUT"
+          else
+            echo "new=yes" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check the program has no syntax errors
+        if: steps.v.outputs.new == 'yes'
+        run: python3 -m py_compile src/desktop-grouper
+
+      - name: Build the .deb
+        if: steps.v.outputs.new == 'yes'
+        run: ./build-deb.sh
+
+      - name: Publish the release
+        if: steps.v.outputs.new == 'yes'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          V: ${{ steps.v.outputs.version }}
+        run: |
+          NOTES="release-notes/v$V.md"
+          [ -f "$NOTES" ] || echo "Desktop Grouper $V" > "$NOTES"
+          gh release create "v$V" "desktop-grouper_${V}_all.deb" \
+            --target "$GITHUB_SHA" --title "Desktop Grouper $V" --notes-file "$NOTES"
