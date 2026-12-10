@@ -33,7 +33,7 @@ Desktop Grouper starts by itself every time you log in. To start it straight aft
 
 ## Updates
 
-Right-click any group to see which version you have and whether it's up to date. Desktop Grouper checks GitHub for a new version shortly after it starts, then every 12 hours. When a new version is out, the menu shows **Update to version …**. Click it and enter your password, and Desktop Grouper downloads the update, checks the file isn't damaged, installs it and restarts. Your groups aren't affected.
+Right-click any group to see which version you have and whether it's up to date. Desktop Grouper checks GitHub for a new version shortly after it starts, then every hour, and again when you open the menu if it hasn't checked in the last 15 minutes. When a new version is out, the menu shows **Update to version …**. Click it and enter your password, and Desktop Grouper downloads the update, checks the file isn't damaged, installs it and restarts. Your groups aren't affected.
 
 The same menu has **Open GitHub Page**.
 
