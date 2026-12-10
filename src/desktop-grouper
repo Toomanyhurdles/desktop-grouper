@@ -23,7 +23,7 @@ from gi.repository import Gtk, Gdk, Gio, GLib, GdkPixbuf, Pango  # noqa: E402
 import cairo  # noqa: E402
 
 APP_ID = 'io.github.toomanyhurdles.DesktopGrouper'
-VERSION = '1.1.1'
+VERSION = '1.1.2'
 GITHUB_REPO = 'Toomanyhurdles/desktop-grouper'
 GITHUB_URL = 'https://github.com/' + GITHUB_REPO
 LATEST_RELEASE_API = 'https://api.github.com/repos/%s/releases/latest' % GITHUB_REPO
@@ -536,21 +536,13 @@ class GroupWindow(Gtk.Window):
         self.cbox.pack_start(self.cimage, False, False, 0)
         self.cbox.pack_start(self.clabel, False, False, 0)
 
-        # Open look: a title and a grid of icons.
+        # Open look: the group's own icon stays exactly where it is, and the
+        # grid of icons appears beside it, away from the screen edges.
         self.ebox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
-        self.ebox.set_margin_top(6)
-        self.ebox.set_margin_bottom(8)
         self.ebox.set_margin_start(8)
         self.ebox.set_margin_end(8)
         self.ebox.set_size_request(150, -1)
-        header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        self.himage = Gtk.Image()
-        self.hlabel = Gtk.Label(xalign=0)
-        self.hlabel.set_ellipsize(Pango.EllipsizeMode.END)
-        self.hlabel.get_style_context().add_class('dg-title')
-        header.pack_start(self.himage, False, False, 0)
-        header.pack_start(self.hlabel, True, True, 0)
-        self.ebox.pack_start(header, False, False, 0)
+        self.cbox.set_halign(Gtk.Align.START)
 
         self.store = Gtk.ListStore(GdkPixbuf.Pixbuf, str, str, str)
         self.store.set_sort_column_id(1, Gtk.SortType.ASCENDING)
@@ -593,6 +585,7 @@ class GroupWindow(Gtk.Window):
         self.ebox.pack_start(self.hint, False, False, 0)
 
         outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.outer = outer
         outer.pack_start(self.cbox, False, False, 0)
         outer.pack_start(self.ebox, False, False, 0)
         self.add(outer)
@@ -633,9 +626,7 @@ class GroupWindow(Gtk.Window):
     def update_header(self):
         name = self.g['name']
         self.clabel.set_text(name)
-        self.hlabel.set_text(name)
         self.cimage.set_from_pixbuf(pixbuf_for_group_icon(self.g['icon'], GROUP_ICON_SIZE))
-        self.himage.set_from_pixbuf(pixbuf_for_group_icon(self.g['icon'], 22))
         self.cbox.set_tooltip_text(name)
         self.queue_draw()
 
@@ -779,7 +770,6 @@ class GroupWindow(Gtk.Window):
         if self.expanded:
             return
         self.expanded = True
-        self.cbox.hide()
         self.ebox.show()
         self.view.unselect_all()
         self.place_expanded()
@@ -789,21 +779,31 @@ class GroupWindow(Gtk.Window):
         if not self.expanded:
             self.collapsed_size = (alloc.width, alloc.height)
 
+    def open_directions(self):
+        """(opens_left, opens_up): away from the nearest screen edges."""
+        cw, ch = self.collapsed_size
+        cx, cy = self.g['x'] + cw / 2, self.g['y'] + ch / 2
+        wa = workarea_at(cx, cy)
+        return cx > wa.x + wa.width / 2, cy > wa.y + wa.height / 2
+
     def place_expanded(self):
-        """Position the open window. On the right half of a screen it opens
-        to the left; near the bottom it opens upwards if there's no room."""
+        """Lay out and position the open window so the group's icon stays
+        exactly where it is and the grid opens away from the screen edges."""
+        left, up = self.open_directions()
+        # Icon goes in the corner nearest the edges; the grid fills the rest.
+        self.cbox.set_halign(Gtk.Align.END if left else Gtk.Align.START)
+        self.outer.reorder_child(self.cbox, 1 if up else 0)
+        self.ebox.set_margin_top(8 if up else 0)
+        self.ebox.set_margin_bottom(0 if up else 8)
         _min, nat = self.get_preferred_size()
         w, h = nat.width, nat.height
         cw, ch = self.collapsed_size
         ax, ay = self.g['x'], self.g['y']
+        x = ax + cw - w if left else ax
+        y = ay + ch - h if up else ay
+        # Only if the open group is bigger than half the screen can it run
+        # off the edge; then keep it on screen.
         wa = workarea_at(ax + cw // 2, ay + ch // 2)
-        if ax + cw / 2 > wa.x + wa.width / 2:
-            x = ax + cw - w                 # right edges line up
-        else:
-            x = ax                          # left edges line up
-        y = ay
-        if y + h > wa.y + wa.height:
-            y = ay + ch - h                 # bottom edges line up
         x = min(max(x, wa.x), wa.x + wa.width - w)
         y = min(max(y, wa.y), wa.y + wa.height - h)
         self.offset = (ax - x, ay - y)
@@ -815,7 +815,8 @@ class GroupWindow(Gtk.Window):
             return
         self.expanded = False
         self.ebox.hide()
-        self.cbox.show()
+        self.cbox.set_halign(Gtk.Align.START)
+        self.outer.reorder_child(self.cbox, 0)
         self.offset = (0, 0)
         self.move(self.g['x'], self.g['y'])
         self.resize(1, 1)
