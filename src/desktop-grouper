@@ -24,7 +24,7 @@ from gi.repository import Gtk, Gdk, Gio, GLib, GdkPixbuf, Pango  # noqa: E402
 import cairo  # noqa: E402
 
 APP_ID = 'io.github.toomanyhurdles.DesktopGrouper'
-VERSION = '1.2.0'
+VERSION = '1.2.1'
 GITHUB_REPO = 'Toomanyhurdles/desktop-grouper'
 GITHUB_URL = 'https://github.com/' + GITHUB_REPO
 LATEST_RELEASE_API = 'https://api.github.com/repos/%s/releases/latest' % GITHUB_REPO
@@ -925,7 +925,15 @@ class GroupWindow(Gtk.Window):
         self.ebox.show()
         self.view.unselect_all()
         self.place_expanded()
+        self.bring_to_front()
         self.queue_draw()
+
+    def bring_to_front(self):
+        """Put this window above the other groups, so an open panel is never
+        hidden behind another group's icon."""
+        gdkwin = self.get_window()
+        if gdkwin is not None and self.get_mapped():
+            gdkwin.raise_()
 
     def on_size_allocate(self, _w, alloc):
         if not self.expanded:
@@ -1097,6 +1105,7 @@ class GroupWindow(Gtk.Window):
         self.app.windows[self.g['id']] = new
         new.expand()
         new.show()
+        new.bring_to_front()
         self.cancel_timers()
         for attr in ('verify_id', 'reveal_id', 'refresh_id', 'move_id'):
             if getattr(self, attr):
