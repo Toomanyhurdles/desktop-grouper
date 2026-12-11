@@ -2,6 +2,8 @@
 # Desktop Grouper - group desktop icons into small windows that open on hover.
 # Copyright (c) 2026 Toomanyhurdles. MIT License.
 
+import ctypes
+import ctypes.util
 import hashlib
 import importlib
 import json
@@ -22,9 +24,93 @@ gi.require_version('Gdk', '3.0')
 gi.require_version('Pango', '1.0')
 from gi.repository import Gtk, Gdk, Gio, GLib, GdkPixbuf, Pango  # noqa: E402
 import cairo  # noqa: E402
+try:
+    gi.require_version('GdkX11', '3.0')
+    from gi.repository import GdkX11  # noqa: E402
+except (ValueError, ImportError):
+    GdkX11 = None
+
+
+# --- Raising a window --------------------------------------------------------
+# A plain "raise" request from a program is ignored by the desktop while some
+# other program has the keyboard focus (it only flags the window as wanting
+# attention). A request marked as coming from a taskbar or pager is always
+# obeyed, so that is what we send.
+
+class _XClientData(ctypes.Union):
+    _fields_ = [('l', ctypes.c_long * 5)]
+
+
+class _XClientMessage(ctypes.Structure):
+    _fields_ = [('type', ctypes.c_int), ('serial', ctypes.c_ulong),
+                ('send_event', ctypes.c_int), ('display', ctypes.c_void_p),
+                ('window', ctypes.c_ulong), ('message_type', ctypes.c_ulong),
+                ('format', ctypes.c_int), ('data', _XClientData)]
+
+
+class _XEvent(ctypes.Union):
+    _fields_ = [('xclient', _XClientMessage), ('pad', ctypes.c_long * 24)]
+
+
+_x11 = None  # (library, display, atom) once connected; False if not possible
+
+
+def _x11_connection():
+    global _x11
+    if _x11 is None:
+        _x11 = False
+        try:
+            name = ctypes.util.find_library('X11')
+            lib = ctypes.CDLL(name) if name else None
+            if lib is not None:
+                lib.XOpenDisplay.restype = ctypes.c_void_p
+                lib.XOpenDisplay.argtypes = [ctypes.c_char_p]
+                lib.XInternAtom.restype = ctypes.c_ulong
+                lib.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+                lib.XDefaultRootWindow.restype = ctypes.c_ulong
+                lib.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+                lib.XSendEvent.restype = ctypes.c_int
+                lib.XSendEvent.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int,
+                                           ctypes.c_long, ctypes.c_void_p]
+                lib.XFlush.argtypes = [ctypes.c_void_p]
+                dpy = lib.XOpenDisplay(None)
+                if dpy:
+                    atom = lib.XInternAtom(dpy, b'_NET_RESTACK_WINDOW', 0)
+                    _x11 = (lib, dpy, atom)
+        except Exception:
+            _x11 = False
+    return _x11
+
+
+def restack_to_top(gdkwin):
+    """Ask the window manager to put this window above its neighbours, the way
+    a taskbar would. Returns False if that is not possible here."""
+    try:
+        if GdkX11 is None or not isinstance(gdkwin, GdkX11.X11Window):
+            return False
+        conn = _x11_connection()
+        if not conn:
+            return False
+        lib, dpy, atom = conn
+        ev = _XEvent()
+        ev.xclient.type = 33            # ClientMessage
+        ev.xclient.display = dpy
+        ev.xclient.window = gdkwin.get_xid()
+        ev.xclient.message_type = atom
+        ev.xclient.format = 32
+        ev.xclient.data.l[0] = 2        # "sent by a pager"
+        ev.xclient.data.l[1] = 0        # no sibling
+        ev.xclient.data.l[2] = 0        # Above
+        mask = (1 << 20) | (1 << 19)    # SubstructureRedirect | SubstructureNotify
+        lib.XSendEvent(dpy, lib.XDefaultRootWindow(dpy), 0, mask, ctypes.byref(ev))
+        lib.XFlush(dpy)
+        return True
+    except Exception:
+        return False
+
 
 APP_ID = 'io.github.toomanyhurdles.DesktopGrouper'
-VERSION = '1.3.2'
+VERSION = '1.3.3'
 GITHUB_REPO = 'Toomanyhurdles/desktop-grouper'
 GITHUB_URL = 'https://github.com/' + GITHUB_REPO
 LATEST_RELEASE_API = 'https://api.github.com/repos/%s/releases/latest' % GITHUB_REPO
@@ -995,7 +1081,8 @@ class GroupWindow(Gtk.Window):
         hidden behind another group's icon."""
         gdkwin = self.get_window()
         if gdkwin is not None and self.get_mapped():
-            gdkwin.raise_()
+            if not restack_to_top(gdkwin):
+                gdkwin.raise_()
 
     def on_size_allocate(self, _w, alloc):
         if not self.expanded:
