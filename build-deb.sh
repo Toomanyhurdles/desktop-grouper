@@ -11,7 +11,7 @@ install -Dm644 data/desktop-grouper-autostart.desktop $PKG/etc/xdg/autostart/des
 install -Dm644 data/desktop-grouper-new.nemo_action  $PKG/usr/share/nemo/actions/desktop-grouper-new.nemo_action
 install -Dm644 data/desktop-grouper.svg              $PKG/usr/share/icons/hicolor/scalable/apps/desktop-grouper.svg
 mkdir -p $PKG/usr/share/desktop-grouper/icons
-install -m644 data/icons/*.svg                       $PKG/usr/share/desktop-grouper/icons/
+install -m644 data/icons/*.svg data/icons/categories.txt $PKG/usr/share/desktop-grouper/icons/
 install -Dm644 data/icons/NOTO-EMOJI-LICENSE.txt     $PKG/usr/share/doc/desktop-grouper/NOTO-EMOJI-LICENSE.txt
 install -Dm644 LICENSE                               $PKG/usr/share/doc/desktop-grouper/copyright
 install -Dm644 README.md                             $PKG/usr/share/doc/desktop-grouper/README.md
