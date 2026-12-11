@@ -24,7 +24,7 @@ from gi.repository import Gtk, Gdk, Gio, GLib, GdkPixbuf, Pango  # noqa: E402
 import cairo  # noqa: E402
 
 APP_ID = 'io.github.toomanyhurdles.DesktopGrouper'
-VERSION = '1.1.6'
+VERSION = '1.2.0'
 GITHUB_REPO = 'Toomanyhurdles/desktop-grouper'
 GITHUB_URL = 'https://github.com/' + GITHUB_REPO
 LATEST_RELEASE_API = 'https://api.github.com/repos/%s/releases/latest' % GITHUB_REPO
@@ -42,7 +42,7 @@ MAX_COLUMNS = 5
 MAX_VISIBLE_HEIGHT = 420
 EXPAND_DELAY_MS = 150
 COLLAPSE_DELAY_MS = 500
-DEFAULT_COLOR = [0.12, 0.13, 0.16, 0.80]
+DEFAULT_COLOR = [0.12, 0.13, 0.16, 1.0]
 DEFAULT_ICON = 'folder'
 
 URI_TARGETS = [Gtk.TargetEntry.new('text/uri-list', 0, 0)]
@@ -60,6 +60,22 @@ PICKER_ICONS = [
     'emblem-favorite', 'starred', 'emblem-important', 'network-workgroup',
     'drive-harddisk', 'computer',
 ]
+
+# 100 extra colourful icons that come with the program.
+BUNDLED_ICON_DIRS = [
+    '/usr/share/desktop-grouper/icons',
+    os.path.join(os.path.dirname(os.path.realpath(__file__)), '..', 'data', 'icons'),
+]
+
+
+def bundled_icons():
+    """Paths of the icons that came with the program, sorted by name."""
+    for d in BUNDLED_ICON_DIRS:
+        if os.path.isdir(d):
+            files = sorted(f for f in os.listdir(d) if f.lower().endswith('.svg'))
+            if files:
+                return [os.path.join(os.path.abspath(d), f) for f in files]
+    return []
 
 CSS = b"""
 .dg-label {
@@ -524,7 +540,7 @@ def ask_icon(current):
     box = dlg.get_content_area()
     box.set_spacing(8)
     box.set_border_width(12)
-    flow = Gtk.FlowBox(max_children_per_line=6, min_children_per_line=6,
+    flow = Gtk.FlowBox(max_children_per_line=8, min_children_per_line=8,
                        selection_mode=Gtk.SelectionMode.NONE,
                        homogeneous=True, row_spacing=4, column_spacing=4)
     theme = Gtk.IconTheme.get_default()
@@ -533,17 +549,27 @@ def ask_icon(current):
         result['icon'] = value
         dlg.response(Gtk.ResponseType.OK)
 
-    for name in PICKER_ICONS:
-        if not theme.has_icon(name):
-            continue
+    def add_button(value, tip):
         btn = Gtk.Button()
         btn.set_relief(Gtk.ReliefStyle.NONE)
-        btn.set_tooltip_text(name)
-        img = Gtk.Image.new_from_pixbuf(pixbuf_for_group_icon(name, 40))
-        btn.add(img)
-        btn.connect('clicked', pick, name)
+        btn.set_tooltip_text(tip)
+        btn.add(Gtk.Image.new_from_pixbuf(pixbuf_for_group_icon(value, 40)))
+        btn.connect('clicked', pick, value)
         flow.add(btn)
-    box.add(flow)
+
+    for path in bundled_icons():
+        name = os.path.splitext(os.path.basename(path))[0].replace('-', ' ')
+        add_button(path, name)
+    for name in PICKER_ICONS:
+        if theme.has_icon(name):
+            add_button(name, name)
+
+    scroller = Gtk.ScrolledWindow()
+    scroller.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+    scroller.set_min_content_height(380)
+    scroller.set_min_content_width(8 * 52 + 24)
+    scroller.add(flow)
+    box.pack_start(scroller, True, True, 0)
 
     def choose_file(_btn):
         fc = Gtk.FileChooserDialog(title='Choose an Image', action=Gtk.FileChooserAction.OPEN)
@@ -573,19 +599,20 @@ def ask_icon(current):
 
 
 def ask_color(current):
-    dlg = Gtk.ColorChooserDialog(title='Group Colour and Transparency')
-    dlg.set_use_alpha(True)
+    dlg = Gtk.ColorChooserDialog(title='Group Colour')
+    dlg.set_use_alpha(False)
     dlg.set_keep_above(True)
     dlg.set_position(Gtk.WindowPosition.MOUSE)
     rgba = Gdk.RGBA()
-    rgba.red, rgba.green, rgba.blue, rgba.alpha = current
+    rgba.red, rgba.green, rgba.blue = current[:3]
+    rgba.alpha = 1.0
     dlg.set_rgba(rgba)
     resp = dlg.run()
     c = dlg.get_rgba()
     dlg.destroy()
     if resp != Gtk.ResponseType.OK:
         return None
-    return [c.red, c.green, c.blue, c.alpha]
+    return [c.red, c.green, c.blue, 1.0]
 
 
 def ask_yes_no(text, secondary, yes_label):
@@ -825,7 +852,7 @@ class GroupWindow(Gtk.Window):
             cr.arc(r + 0.5, h - r - 0.5, r, math.pi / 2, math.pi)
             cr.arc(r + 0.5, r + 0.5, r, math.pi, 3 * math.pi / 2)
             cr.close_path()
-            cr.set_source_rgba(*self.g['color'])
+            cr.set_source_rgb(*self.g['color'][:3])
             cr.fill_preserve()
             cr.set_source_rgba(1, 1, 1, 0.18)
             cr.set_line_width(1)
@@ -1304,7 +1331,7 @@ class GroupWindow(Gtk.Window):
         menu.append(Gtk.SeparatorMenuItem())
         add('_Rename…', self.do_rename)
         add('Change _Icon…', self.do_change_icon)
-        add('_Colour and Transparency…', self.do_change_color)
+        add('_Colour…', self.do_change_color)
         add_check('_Lock Position', bool(self.g.get('locked')), self.set_locked)
         add_check('_Snap to Grid (all groups)', self.app.settings['snap'], self.app.set_snap)
         menu.append(Gtk.SeparatorMenuItem())
@@ -1662,6 +1689,7 @@ class App(Gtk.Application):
             g.setdefault('name', os.path.basename(g['folder']))
             g.setdefault('icon', DEFAULT_ICON)
             g.setdefault('color', list(DEFAULT_COLOR))
+            g['color'] = [float(c) for c in g['color'][:3]] + [1.0]   # panels are always solid
             g.setdefault('locked', False)
             g['x'], g['y'] = self.clamp(int(g.get('x', 100)), int(g.get('y', 100)))
             self.groups.append(g)

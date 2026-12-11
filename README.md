@@ -23,8 +23,8 @@ Desktop Grouper starts by itself every time you log in. To start it straight aft
 - **Move a group:** hover to open it, then drag its title bar.
 - **Group options:** right-click a group for:
   - Rename
-  - Change Icon
-  - Colour and Transparency
+  - Change Icon (100 colourful icons come with the program, plus your system's icons, or pick your own image)
+  - Colour
   - Lock Position
   - Snap to Grid
   - Open Group Folder
@@ -55,4 +55,6 @@ Uninstalling leaves your **Desktop Groups** folder and everything in it alone.
 
 ## Licence
 
-MIT
+Desktop Grouper is MIT licensed.
+
+The 100 colourful group icons are from [Noto Emoji](https://github.com/googlefonts/noto-emoji) by Google, used under its open licence. A copy of that licence is installed at `/usr/share/doc/desktop-grouper/NOTO-EMOJI-LICENSE.txt`.
