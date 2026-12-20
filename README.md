@@ -2,7 +2,7 @@
 
 Small group windows for the Cinnamon desktop. Each group looks like an ordinary desktop icon. Hover over it and it opens to show the icons you've dragged into it, so you can sort your desktop shortcuts into categories.
 
-Made for Linux Mint 22 (Cinnamon), with the Nemo desktop turned on.
+Made for Linux Mint 22 (Cinnamon), with the Nemo desktop turned on. On a Wayland session it runs through XWayland (the X11 compatibility layer). Wayland support is new, so please report anything odd.
 
 ## Install
 

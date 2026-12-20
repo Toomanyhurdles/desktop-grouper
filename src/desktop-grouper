@@ -22,13 +22,38 @@ import gi
 gi.require_version('Gtk', '3.0')
 gi.require_version('Gdk', '3.0')
 gi.require_version('Pango', '1.0')
+# On a Wayland desktop, run through its X11 layer (XWayland) when there is
+# one: only there can a program put its own windows where it wants, which
+# Desktop Grouper depends on. Without XWayland it falls back to Wayland.
+_set_backend = 'GDK_BACKEND' not in os.environ
+if _set_backend:
+    os.environ['GDK_BACKEND'] = 'x11,wayland'
 from gi.repository import Gtk, Gdk, Gio, GLib, GdkPixbuf, Pango  # noqa: E402
+if _set_backend:
+    del os.environ['GDK_BACKEND']   # don't pass it on to programs we open
 import cairo  # noqa: E402
 try:
     gi.require_version('GdkX11', '3.0')
     from gi.repository import GdkX11  # noqa: E402
 except (ValueError, ImportError):
     GdkX11 = None
+
+
+def _running_on_wayland():
+    """True on a Wayland desktop, whether the program runs on Wayland itself
+    or through XWayland."""
+    if os.environ.get('WAYLAND_DISPLAY') or os.environ.get('XDG_SESSION_TYPE') == 'wayland':
+        return True
+    try:
+        display = Gdk.Display.get_default()
+        if 'Wayland' in type(display).__name__:
+            return True
+        return 'XWAYLAND' in (display.get_monitor(0).get_model() or '').upper()
+    except Exception:
+        return False
+
+
+ON_WAYLAND = _running_on_wayland()
 
 
 # --- Raising a window --------------------------------------------------------
@@ -110,7 +135,7 @@ def restack_to_top(gdkwin):
 
 
 APP_ID = 'io.github.toomanyhurdles.DesktopGrouper'
-VERSION = '1.3.3'
+VERSION = '1.3.4'
 GITHUB_REPO = 'Toomanyhurdles/desktop-grouper'
 GITHUB_URL = 'https://github.com/' + GITHUB_REPO
 LATEST_RELEASE_API = 'https://api.github.com/repos/%s/releases/latest' % GITHUB_REPO
@@ -791,6 +816,7 @@ class GroupWindow(Gtk.Window):
         self.reveal_id = 0
         self.expand_id = 0
         self.collapse_id = 0
+        self.pointer_in = False       # from enter/leave events (used on Wayland)
         self.move_id = 0
         self.refresh_id = 0
         self.user_moving = False
@@ -1010,6 +1036,11 @@ class GroupWindow(Gtk.Window):
     # ---------- open / close on hover
 
     def pointer_inside(self):
+        if ON_WAYLAND:
+            # On Wayland the program is only told where the mouse is while it
+            # is over one of our windows; after it leaves, the last position
+            # it saw would still look "inside". So go by enter/leave events.
+            return self.pointer_in
         gdkwin = self.get_window()
         if gdkwin is None:
             return False
@@ -1026,6 +1057,7 @@ class GroupWindow(Gtk.Window):
             self.collapse_id = 0
 
     def on_enter(self, _w, event):
+        self.pointer_in = True
         if event.detail == Gdk.NotifyType.INFERIOR:
             return False
         self.cancel_timers()
@@ -1036,6 +1068,7 @@ class GroupWindow(Gtk.Window):
     def on_leave(self, _w, event):
         if event.detail == Gdk.NotifyType.INFERIOR:
             return False
+        self.pointer_in = False
         self.schedule_collapse()
         return False
 
@@ -1234,6 +1267,7 @@ class GroupWindow(Gtk.Window):
     # ---------- dropping icons in
 
     def on_drag_motion(self, _w, _ctx, _x, _y, _time):
+        self.pointer_in = True
         if self.collapse_id:
             GLib.source_remove(self.collapse_id)
             self.collapse_id = 0
@@ -1291,6 +1325,7 @@ class GroupWindow(Gtk.Window):
         return False
 
     def on_drag_leave(self, _w, _ctx, _time):
+        self.pointer_in = False
         if self.retired:
             GLib.idle_add(self._retire_now)
             return
@@ -1304,6 +1339,7 @@ class GroupWindow(Gtk.Window):
         return True
 
     def on_drag_data_received(self, _w, ctx, _x, _y, data, _info, time):
+        self.pointer_in = True       # an icon was dropped here, so the pointer is too
         uris = data.get_uris() or []
         added = self.take_uris(uris)
         # Never ask the source program to delete anything: we already moved
